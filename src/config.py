@@ -19,16 +19,18 @@ except ImportError:
     pass
 
 
-def _stored_api_key():
+def _stored_config():
     if not config_file.exists():
-        return None
+        return {}
 
     try:
         with open(config_file, "r") as f:
-            return json.load(f).get("api_key")
+            data = json.load(f)
 
     except (OSError, ValueError, json.JSONDecodeError):
-        return None
+        return {}
+
+    return data if isinstance(data, dict) else {}
 
 
 def _env_config():
@@ -36,10 +38,13 @@ def _env_config():
     user = os.environ.get("ATLAS_NNTP_USER")
     pwd = os.environ.get("ATLAS_NNTP_PASS")
     port = os.environ.get("ATLAS_NNTP_PORT", "563")
-    mode = os.environ.get("ATLAS_INDEX_MODE", "dynamic")
 
     if not all([host, user, pwd]):
         return None
+
+    #creds come from env, but groups are picked in the menu and saved to config.json
+    stored = _stored_config()
+    mode = os.environ.get("ATLAS_INDEX_MODE") or stored.get("index_mode") or "dynamic"
 
     try:
         port = int(port)
@@ -56,17 +61,18 @@ def _env_config():
         "username": user,
         "password": pwd,
         "port": port,
-        "group": "",
-        "groups": [],
+        "group": stored.get("group") or "",
+        "groups": [g for g in (stored.get("groups") or []) if g],
         "index_mode": mode,
         "api_port": api_port,
         "api_host": os.environ.get("ATLAS_API_HOST", "127.0.0.1"),
     }
 
-    stored = _stored_api_key()
+    if not env_cfg["groups"] and env_cfg["group"]:
+        env_cfg["groups"] = [env_cfg["group"]]
 
-    if stored:
-        env_cfg["api_key"] = stored
+    if stored.get("api_key"):
+        env_cfg["api_key"] = stored["api_key"]
 
     return env_cfg
 

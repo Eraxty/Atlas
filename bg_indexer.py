@@ -7,6 +7,7 @@ from src.sab import start as start_sab, is_running as sab_running, wait_ready as
 from src.paths import app_dir
 from src.atomic import atomic_replace
 from pathlib import Path
+from nntp import NNTPReplyError
 import os
 import signal
 import sys
@@ -20,8 +21,16 @@ PID_FILE = BASE_DIR / "bg_indexer.pid"
 
 HISTORY_LEN = 60
 
+FAILED_RETRY = 300 #secs before a skipped group gets another go
+ACCOUNT_RETRY = 300 #secs between reconnects when the provider rejects the account
+ACCOUNT_CODES = {481, 482, 502} #auth failed / quota used up / access denied
 
-def update_status(running, group, indexer, idle = False, status = "running", error = False, errors = 0):
+
+def is_account_error(e):
+    return isinstance(e, NNTPReplyError) and e.code in ACCOUNT_CODES
+
+
+def update_status(running, group, indexer, idle = False, status = "running", error = False, errors = 0, message = ""):
     data = {
         "running": running,
         "group": group,
@@ -30,6 +39,7 @@ def update_status(running, group, indexer, idle = False, status = "running", err
         "mode": indexer.mode,
         "status": status,
         "error_count": errors,
+        "message": message,
         "pid": os.getpid()
     }
 
@@ -229,7 +239,8 @@ def main():
     groups = tracked_groups(config)
     group_idx = 0
     errors = {}
-    failed = set()
+    failed = {} #group>when it got skipped
+    account_error = None
     error = False
     stats = Stats()
 
@@ -267,11 +278,7 @@ def main():
                     print("config changed")
 
                 groups = tracked_groups(config)
-                failed &= set(groups)
-
-                for g in list(failed):
-                    if g not in groups:
-                        failed.discard(g)
+                failed = {g: t for g, t in failed.items() if g in groups}
 
                 if not groups:
                     idle_sleep(10, lambda: stop_requested)
@@ -291,8 +298,16 @@ def main():
                 group_idx += 1
 
                 if group in failed:
-                    idle_sleep(5, lambda: stop_requested)
-                    continue
+                    if time.time() - failed[group] < FAILED_RETRY:
+                        if all(g in failed for g in groups):
+                            idle_sleep(5, lambda: stop_requested)
+
+                        continue
+
+                    #cooldown is over so another try
+                    del failed[group]
+                    errors[group] = 0
+                    print(f"retrying {group}")
 
                 try:
                     if not client.server:
@@ -314,9 +329,10 @@ def main():
                         stats.write(group, indexer.mode, True, idle_now)
                         last_stats_write = now
 
-                    recovered = errors.get(group, 0) > 0
+                    recovered = errors.get(group, 0) > 0 or account_error is not None
                     errors[group] = 0
-                    failed.discard(group)
+                    account_error = None
+                    failed.pop(group, None)
 
                     active = [g for g in groups if g not in failed]
                     idle_now = indexer.all_idle(active) and not any(indexer.is_backfilling(g) for g in active)
@@ -335,14 +351,30 @@ def main():
                         break
 
                     stats.record_error()
+
+                    #the account is dead, not the group so dont burn through every group, wait it out
+                    if is_account_error(e):
+                        account_error = str(e)
+                        print(f"{red}Provider rejected the account: {e}. Retrying in {ACCOUNT_RETRY // 60}m{reset}")
+                        update_status(True, ", ".join(groups), indexer, False, "error", error=True, errors=sum(errors.values()), message=account_error)
+
+                        try:
+                            client.disconnect()
+                        except Exception:
+                            pass
+
+                        idle_sleep(ACCOUNT_RETRY, lambda: stop_requested)
+                        continue
+
                     errors[group] = errors.get(group, 0) + 1
 
                     if errors[group] < 3:
                         update_status(True, ", ".join(groups), indexer, indexer.is_idle(group), "warning", error=error, errors=sum(errors.values()))
 
                     if errors[group] >= 3:
-                        print(f"{red}Too many errors on {group}, skipping it{reset}")
-                        failed.add(group)
+                        print(f"{red}Too many errors on {group}, skipping it for {FAILED_RETRY // 60}m{reset}")
+                        failed[group] = time.time()
+                        update_status(True, ", ".join(groups), indexer, False, "warning", error=error, errors=sum(errors.values()), message=f"{len(failed)}/{len(groups)} groups failing, retrying every {FAILED_RETRY // 60}m")
                         continue
 
                     print(f"{red}Indexing error ({group}): {e}{reset}")

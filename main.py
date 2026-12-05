@@ -733,12 +733,21 @@ def main():
 
         idx_text = Text()
         if indexing:
-        
-            if st == "warning":
+            message = status.get("message") or ""
+
+            if st == "error":
+                idx_text.append(f"{label} ", style = "red")
+                idx_text.append("[ERROR]", style = "red bold")
+                if message:
+                    idx_text.append(f" {message}", style = "red")
+
+            elif st == "warning":
                 extra = f" ({err_count} errors)" if err_count else ""
                 idx_text.append(f"{label} ", style = "yellow")
                 idx_text.append("[WARNING]", style = "yellow bold")
                 idx_text.append(extra, style = "yellow")
+                if message:
+                    idx_text.append(f" - {message}", style = "yellow")
         
             elif status.get("idle"):
                 idx_text.append(f"{label} (idle)", style = "cyan")
